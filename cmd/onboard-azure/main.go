@@ -10,7 +10,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -21,12 +23,14 @@ import (
 )
 
 type azureUser struct {
-	ID                string `json:"id"`
-	DisplayName       string `json:"displayName"`
-	UserPrincipalName string `json:"userPrincipalName"`
+	ID string `json:"id"`
 }
 
 type audit struct {
+	RequestID string `json:"requestId"`
+	Status    string `json:"status"`
+	Step      string `json:"step"`
+
 	Timestamp  string `json:"timestamp"`
 	Email      string `json:"email"`
 	Group      string `json:"entraGroup"`
@@ -73,85 +77,139 @@ func main() {
 		return
 	}
 
-	ensureAzureCLI()
-	userJSON := run("az", "ad", "user", "show", "--id", *email, "--query", "{id:id,displayName:displayName,userPrincipalName:userPrincipalName}", "-o", "json")
-	var user azureUser
-	if err := json.Unmarshal([]byte(userJSON), &user); err != nil {
-		fail("could not parse Entra user %q: %v", *email, err)
+	entry := audit{Email: *email, Group: *group, Role: *role, Scope: *scope}
+	if err := provision(".", &entry, azureCLI); err != nil {
+		fail("%v", err)
 	}
-	if user.ID == "" {
-		fail("could not resolve Entra user %q: Azure CLI returned no object ID", *email)
-	}
-	fmt.Printf("Resolved: %s (%s)\n", user.DisplayName, user.UserPrincipalName)
+	fmt.Println("RESULT:", strings.ToLower(strings.ReplaceAll(entry.Status, "_", " ")))
+}
 
+func azureCLI(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "az", args...)
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return out, err
+}
+
+type runner func(...string) ([]byte, error)
+
+func provision(dir string, a *audit, run runner) (err error) {
 	now := time.Now().UTC()
-	result := audit{Timestamp: now.Format(time.RFC3339), Email: *email, Group: *group, Role: *role, Scope: *scope, UserID: user.ID}
-	member := strings.TrimSpace(run("az", "ad", "group", "member", "check", "--group", *group, "--member-id", user.ID, "--query", "value", "-o", "tsv"))
-	if !strings.EqualFold(member, "true") {
-		run("az", "ad", "group", "member", "add", "--group", *group, "--member-id", user.ID)
-		result.GroupAdded = true
-		fmt.Println("Added to Entra group.")
-	} else {
-		fmt.Println("Already in Entra group; skipped.")
-	}
-
-	assignments := strings.TrimSpace(run("az", "role", "assignment", "list", "--assignee", user.ID, "--scope", *scope, "--role", *role, "-o", "json"))
-	if assignments == "" || assignments == "[]" {
-		run("az", "role", "assignment", "create", "--assignee-object-id", user.ID, "--assignee-principal-type", "User", "--role", *role, "--scope", *scope, "-o", "none")
-		result.RoleAdded = true
-		fmt.Println("Assigned Azure RBAC role.")
-	} else {
-		fmt.Println("Azure RBAC role already exists at this scope; skipped.")
-	}
-
-	writeAudit(result, now)
-	if !result.GroupAdded && !result.RoleAdded {
-		fmt.Println("RESULT: no changes")
-	} else {
-		fmt.Println("RESULT: applied")
-	}
-}
-
-func ensureAzureCLI() {
-	if _, err := exec.LookPath("az"); err != nil {
-		fail("Azure CLI (az) is required. Install it, run 'az login', then retry")
-	}
-	run("az", "account", "show", "-o", "none")
-}
-
-func run(name string, args ...string) string {
-	cmd := exec.Command(name, args...)
-	// Keep stdout clean: Azure CLI warnings on stderr must not corrupt JSON/TSV.
-	output, err := cmd.Output()
+	a.Timestamp = now.Format(time.RFC3339Nano)
+	f, err := os.CreateTemp(dir, "onboarding-audit-"+now.Format("20060102T150405Z")+"-*.json")
 	if err != nil {
-		stderr := ""
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			stderr = strings.TrimSpace(string(exitErr.Stderr))
+		return fmt.Errorf("reserve audit: %w", err)
+	}
+	path := f.Name()
+	if err = f.Close(); err != nil {
+		return err
+	}
+	a.RequestID = strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "onboarding-audit-"), ".json")
+	fmt.Println("Audit:", path)
+	a.Status = "IN_PROGRESS"
+	a.Step = "account"
+	if err = save(path, a); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("%s: %w", a.Step, err)
+			a.Status = "FAILED"
+			if a.GroupAdded || a.RoleAdded {
+				a.Status = "PARTIALLY_APPLIED"
+			} else if a.Step == "add group" || a.Step == "assign role" {
+				a.Status = "UNKNOWN"
+			}
 		}
-		if stderr == "" {
-			stderr = err.Error()
-		}
-		fail("command failed: %s %s\n%s", name, strings.Join(args, " "), stderr)
+		err = errors.Join(err, save(path, a))
+	}()
+	if _, err = run("account", "show", "-o", "none"); err != nil {
+		return err
 	}
-	return string(output)
+	a.Step = "resolve user"
+	data, err := run("ad", "user", "show", "--id", a.Email, "-o", "json")
+	if err != nil {
+		return err
+	}
+	var user azureUser
+	if json.Unmarshal(data, &user) != nil || user.ID == "" {
+		return errors.New("invalid Entra user response")
+	}
+	a.UserID = user.ID
+	a.Step = "check membership"
+	data, err = run("ad", "group", "member", "check", "--group", a.Group, "--member-id", a.UserID, "--query", "value", "-o", "tsv")
+	if err != nil {
+		return err
+	}
+	member := strings.ToLower(strings.TrimSpace(string(data)))
+	if member != "true" && member != "false" {
+		return errors.New("invalid membership response")
+	}
+	// Complete both reads before granting any access.
+	a.Step = "check role"
+	data, err = run("role", "assignment", "list", "--assignee", a.UserID, "--scope", a.Scope, "--role", a.Role, "-o", "json")
+	if err != nil {
+		return err
+	}
+	var roles []struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(data, &roles) != nil || roles == nil {
+		return errors.New("invalid role list")
+	}
+	for _, role := range roles {
+		if role.ID == "" {
+			return errors.New("missing assignment ID")
+		}
+	}
+	if member == "false" {
+		a.Step = "add group"
+		if err = save(path, a); err != nil {
+			return err
+		}
+		if _, err = run("ad", "group", "member", "add", "--group", a.Group, "--member-id", a.UserID); err != nil {
+			return err
+		}
+		a.GroupAdded = true
+	}
+	if len(roles) == 0 {
+		a.Step = "assign role"
+		if err = save(path, a); err != nil {
+			return err
+		}
+		if _, err = run("role", "assignment", "create", "--assignee-object-id", a.UserID, "--assignee-principal-type", "User", "--role", a.Role, "--scope", a.Scope, "-o", "none"); err != nil {
+			return err
+		}
+		a.RoleAdded = true
+	}
+	a.Step = "complete"
+	a.Status = "NO_CHANGES"
+	if a.GroupAdded || a.RoleAdded {
+		a.Status = "APPLIED"
+	}
+	return nil
 }
 
-func writeAudit(entry audit, now time.Time) {
-	b, err := json.MarshalIndent(entry, "", "  ")
+// Replace the snapshot atomically so a failed write preserves the previous state.
+func save(path string, a *audit) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".onboarding-audit-*")
 	if err != nil {
-		fail("create audit record: %v", err)
+		return err
 	}
-	name := "onboarding-audit-" + now.Format("20060102T150405Z") + ".json"
-	path := filepath.Join(".", name)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(a)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
-		fail("create audit record: %v", err)
+		return err
 	}
-	defer f.Close()
-	if _, err := f.Write(append(b, '\n')); err != nil {
-		fail("write audit record: %v", err)
-	}
-	fmt.Printf("Audit record written to %s\n", path)
+	return os.Rename(f.Name(), path)
 }
 
 func fail(format string, args ...any) {
